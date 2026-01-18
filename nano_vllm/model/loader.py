@@ -15,6 +15,7 @@ def load_model(
     model_path: str,
     device: str = "cuda",
     dtype: torch.dtype = torch.float16,
+    use_flash_attn: bool = True,
 ) -> LlamaForCausalLM:
     """Load a Llama model from HuggingFace.
 
@@ -23,6 +24,7 @@ def load_model(
                    or local path to model directory
         device: Device to load model on ("cuda" or "cpu")
         dtype: Data type for model weights
+        use_flash_attn: Whether to use FlashAttention if available (Phase 5)
 
     Returns:
         Loaded LlamaForCausalLM model
@@ -33,8 +35,15 @@ def load_model(
     # Load config
     config = ModelConfig.from_pretrained(local_path)
 
+    print(f"Loading model: {model_path}")
+    print(f"  Hidden size: {config.hidden_size}")
+    print(f"  Layers: {config.num_hidden_layers}")
+    print(f"  Attention heads: {config.num_attention_heads}")
+    print(f"  KV heads: {config.num_key_value_heads}")
+    print(f"  FlashAttention: {use_flash_attn}")
+
     # Create model
-    model = LlamaForCausalLM(config)
+    model = LlamaForCausalLM(config, use_flash_attn=use_flash_attn)
 
     # Load weights
     state_dict = _load_weights(local_path)

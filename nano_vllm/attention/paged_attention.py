@@ -100,18 +100,43 @@ def paged_attention(
     attn_weights = torch.matmul(query, gathered_keys.transpose(-2, -1)) * scale
     # attn_weights: [batch, num_heads, seq_len, max_ctx_len]
 
-    # Create attention mask for padding and causality
+    # Create attention mask for padding AND causal masking
+    # Start with all zeros (no masking)
     attn_mask = torch.zeros(
         (batch_size, 1, seq_len, max_context_len),
         device=device,
         dtype=dtype,
     )
 
+    # Create indices for vectorized causal mask computation
+    # q_idx: [0, 1, 2, ..., seq_len-1] as column vector
+    # ctx_idx: [0, 1, 2, ..., max_context_len-1] as row vector
+    q_idx = torch.arange(seq_len, device=device).unsqueeze(1)
+    ctx_idx = torch.arange(max_context_len, device=device).unsqueeze(0)
+
     for batch_idx in range(batch_size):
         context_len = context_lens[batch_idx]
-        # Mask out padding positions (positions >= context_len)
-        if context_len < max_context_len:
-            attn_mask[batch_idx, :, :, context_len:] = float("-inf")
+
+        # Query positions start at (context_len - seq_len) in the full context
+        start_pos = context_len - seq_len
+
+        # Causal mask: query at position q can attend to context positions <= (start_pos + q)
+        # This is: ctx_idx <= start_pos + q_idx
+        # Inverted for masking: ctx_idx > start_pos + q_idx should be masked
+        causal_valid = ctx_idx <= (start_pos + q_idx)
+
+        # Also mask padding positions: ctx_idx >= context_len
+        padding_valid = ctx_idx < context_len
+
+        # Combined mask: position is valid if both causal AND not padding
+        valid_mask = causal_valid & padding_valid
+
+        # Apply mask: invalid positions get -inf
+        attn_mask[batch_idx, 0, :, :] = torch.where(
+            valid_mask,
+            torch.tensor(0.0, device=device, dtype=dtype),
+            torch.tensor(float("-inf"), device=device, dtype=dtype),
+        )
 
     attn_weights = attn_weights + attn_mask
 

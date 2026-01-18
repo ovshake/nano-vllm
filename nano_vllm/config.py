@@ -7,7 +7,7 @@ import json
 
 @dataclass
 class ModelConfig:
-    """Configuration for Llama-style models."""
+    """Configuration for Llama models."""
 
     vocab_size: int
     hidden_size: int

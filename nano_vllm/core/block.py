@@ -5,11 +5,33 @@ how operating systems manage virtual memory with pages.
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional, Tuple
 
 
 # Default block size (tokens per block)
 BLOCK_SIZE = 16
+
+
+def hash_token_block(token_ids: Tuple[int, ...], parent_hash: Optional[int] = None) -> int:
+    """Compute a cumulative hash for a block of tokens including its prefix chain.
+
+    Used for prefix caching to identify shared prefixes. The hash includes the
+    parent block's hash to create a chain, ensuring that blocks at the same
+    position with different prefixes have different hashes.
+
+    Args:
+        token_ids: Tuple of token IDs (must be tuple for hashability)
+        parent_hash: Hash of the previous block in the chain (None for first block)
+
+    Returns:
+        Cumulative hash value that uniquely identifies this block AND all previous blocks
+    """
+    # Combine parent hash with current block tokens for cumulative hash
+    # This ensures blocks are only shared when the ENTIRE prefix matches
+    if parent_hash is None:
+        return hash(token_ids)
+    else:
+        return hash((parent_hash, token_ids))
 
 
 @dataclass
@@ -22,15 +44,28 @@ class Block:
     Attributes:
         block_id: Unique identifier for this physical block
         block_size: Number of tokens this block can hold
-        ref_count: Reference count for copy-on-write (future: prefix sharing)
+        ref_count: Reference count for prefix sharing
+        prefix_hash: Hash of tokens stored in this block (for prefix caching)
+        is_full: Whether the block is completely filled
     """
 
     block_id: int
     block_size: int = BLOCK_SIZE
     ref_count: int = 1
+    prefix_hash: Optional[int] = None
+    is_full: bool = False
+
+    def increment_ref(self) -> None:
+        """Increment reference count (when sharing with another sequence)."""
+        self.ref_count += 1
+
+    def decrement_ref(self) -> int:
+        """Decrement reference count. Returns new count."""
+        self.ref_count -= 1
+        return self.ref_count
 
     def __repr__(self) -> str:
-        return f"Block(id={self.block_id}, refs={self.ref_count})"
+        return f"Block(id={self.block_id}, refs={self.ref_count}, hash={self.prefix_hash})"
 
 
 @dataclass
@@ -68,10 +103,22 @@ class BlockTable:
         Returns:
             Physical block ID in the global cache
         """
+        if logical_block_idx < 0:
+            raise IndexError(
+                f"Invalid logical block index {logical_block_idx}. "
+                f"Index must be non-negative."
+            )
         if logical_block_idx >= len(self.block_ids):
+            max_seq_len = len(self.block_ids) * self.block_size
+            requested_token_range = (
+                logical_block_idx * self.block_size,
+                (logical_block_idx + 1) * self.block_size - 1
+            )
             raise IndexError(
                 f"Logical block {logical_block_idx} not allocated. "
-                f"Table has {len(self.block_ids)} blocks."
+                f"Table has {len(self.block_ids)} blocks (max {max_seq_len} tokens). "
+                f"Requested block covers tokens {requested_token_range[0]}-{requested_token_range[1]}. "
+                f"Allocated blocks: {self.block_ids}"
             )
         return self.block_ids[logical_block_idx]
 

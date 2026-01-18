@@ -42,6 +42,11 @@ class KVCache:
         # Current sequence length (how much of the cache is filled)
         self.seq_len = 0
 
+        # Write position for current forward pass (saved by begin_forward)
+        # This ensures all layers write to the same position
+        self._write_position: int = 0
+        self._pending_seq_len: int = 0
+
         # Pre-allocate the cache (no batch dimension - one cache per sequence)
         # Shape: [num_layers, 2, num_kv_heads, max_seq_len, head_dim]
         self.cache = torch.zeros(
@@ -50,6 +55,24 @@ class KVCache:
             dtype=dtype,
         )
 
+    def begin_forward(self, new_seq_len: int) -> None:
+        """Begin a forward pass. Must be called before update() for each layer.
+
+        This saves the current write position so all layers write to the same location.
+
+        Args:
+            new_seq_len: Number of new tokens being processed
+        """
+        self._write_position = self.seq_len
+        self._pending_seq_len = new_seq_len
+
+    def end_forward(self) -> None:
+        """End a forward pass. Must be called after all layers have run update().
+
+        This commits the seq_len update after all layers have written to the cache.
+        """
+        self.seq_len = self._write_position + self._pending_seq_len
+
     def update(
         self,
         layer_idx: int,
@@ -57,6 +80,9 @@ class KVCache:
         value_states: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Update cache with new key/value states and return full cached states.
+
+        Note: Call begin_forward() before the first layer and end_forward() after
+        the last layer to ensure correct write positions across all layers.
 
         Args:
             layer_idx: Which layer this is for
@@ -67,19 +93,16 @@ class KVCache:
             Tuple of (all_keys, all_values) including cached + new states
             Shape: [1, num_kv_heads, total_seq_len, head_dim]
         """
-        # Remove batch dimension for storage (we know batch=1 for per-seq cache)
         new_seq_len = key_states.shape[2]
+        write_pos = self._write_position
 
-        # Write new states to cache at current position
-        self.cache[layer_idx, 0, :, self.seq_len : self.seq_len + new_seq_len, :] = key_states[0]
-        self.cache[layer_idx, 1, :, self.seq_len : self.seq_len + new_seq_len, :] = value_states[0]
+        # Write new states to cache at the saved write position
+        # All layers use the same write_pos, ensuring correct alignment
+        self.cache[layer_idx, 0, :, write_pos : write_pos + new_seq_len, :] = key_states[0]
+        self.cache[layer_idx, 1, :, write_pos : write_pos + new_seq_len, :] = value_states[0]
 
-        # Only update seq_len on first layer to avoid double counting
-        if layer_idx == 0:
-            self.seq_len += new_seq_len
-
-        # Return all cached states up to current position
-        end_pos = self.seq_len
+        # Return all cached states up to and including new tokens
+        end_pos = write_pos + new_seq_len
         keys = self.cache[layer_idx, 0, :, :end_pos, :].unsqueeze(0)  # Add batch dim back
         values = self.cache[layer_idx, 1, :, :end_pos, :].unsqueeze(0)
 
@@ -92,6 +115,8 @@ class KVCache:
     def reset(self):
         """Reset the cache for reuse."""
         self.seq_len = 0
+        self._write_position = 0
+        self._pending_seq_len = 0
 
     @property
     def memory_usage_mb(self) -> float:

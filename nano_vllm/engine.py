@@ -17,8 +17,8 @@ from nano_vllm.model.llama import LlamaForCausalLM
 from nano_vllm.cache import KVCache, BlockKVCache
 from nano_vllm.sampler import Sampler
 from nano_vllm.core.sequence import Sequence, SequenceStatus
-from nano_vllm.core.scheduler import Scheduler, SchedulerOutputs
-from nano_vllm.core.block import BLOCK_SIZE, BlockTable
+from nano_vllm.core.scheduler import Scheduler, SchedulerOutputs, SchedulingPolicy
+from nano_vllm.core.block import BLOCK_SIZE, BlockTable, compute_num_blocks
 from nano_vllm.core.block_manager import BlockManager
 
 
@@ -57,6 +57,11 @@ class LLMEngine:
         use_paged_attention: bool = True,
         num_blocks: Optional[int] = None,
         block_size: int = BLOCK_SIZE,
+        scheduling_policy: SchedulingPolicy = SchedulingPolicy.PRIORITY,
+        enable_preemption: bool = True,
+        max_prefill_tokens: int = 512,
+        enable_prefix_caching: bool = True,
+        use_flash_attn: bool = True,
     ):
         """Initialize the engine.
 
@@ -69,6 +74,11 @@ class LLMEngine:
             use_paged_attention: If True, use PagedAttention (Phase 3)
             num_blocks: Number of blocks for PagedAttention (auto-calculated if None)
             block_size: Tokens per block for PagedAttention
+            scheduling_policy: FCFS or PRIORITY scheduling
+            enable_preemption: If True, can preempt low-priority for high-priority
+            max_prefill_tokens: Maximum tokens to prefill per iteration (chunked prefill)
+            enable_prefix_caching: If True, share KV blocks for common prefixes
+            use_flash_attn: If True, use FlashAttention when available (Phase 5)
         """
         self.device = device
         self.dtype = dtype
@@ -76,10 +86,15 @@ class LLMEngine:
         self.max_batch_size = max_batch_size
         self.use_paged_attention = use_paged_attention
         self.block_size = block_size
+        self.scheduling_policy = scheduling_policy
+        self.enable_preemption = enable_preemption
+        self.max_prefill_tokens = max_prefill_tokens
+        self.enable_prefix_caching = enable_prefix_caching
+        self.use_flash_attn = use_flash_attn
 
         # Load model
         print(f"Loading model from {model_path}...")
-        self.model = load_model(model_path, device=device, dtype=dtype)
+        self.model = load_model(model_path, device=device, dtype=dtype, use_flash_attn=use_flash_attn)
         self.config = self.model.config
         print(f"Model loaded: {self.config.num_hidden_layers} layers, {self.config.hidden_size} hidden size")
 
@@ -100,7 +115,11 @@ class LLMEngine:
             print(f"Using PagedAttention with {num_blocks} blocks (block_size={block_size})")
 
             # Create block manager and global KV cache
-            self.block_manager = BlockManager(num_blocks=num_blocks, block_size=block_size)
+            self.block_manager = BlockManager(
+                num_blocks=num_blocks,
+                block_size=block_size,
+                enable_prefix_caching=enable_prefix_caching,
+            )
             self.block_kv_cache = BlockKVCache.from_config(
                 config=self.config,
                 num_blocks=num_blocks,
@@ -115,12 +134,20 @@ class LLMEngine:
                 max_batch_size=max_batch_size,
                 block_manager=self.block_manager,
                 block_size=block_size,
+                scheduling_policy=scheduling_policy,
+                enable_preemption=enable_preemption,
+                max_prefill_tokens=max_prefill_tokens,
             )
         else:
             # Legacy mode without PagedAttention
             self.block_manager = None
             self.block_kv_cache = None
-            self.scheduler = Scheduler(max_batch_size=max_batch_size)
+            self.scheduler = Scheduler(
+                max_batch_size=max_batch_size,
+                scheduling_policy=scheduling_policy,
+                enable_preemption=False,  # No preemption without block manager
+                max_prefill_tokens=max_prefill_tokens,
+            )
 
         # Track prompts for output
         self._prompts: Dict[int, str] = {}
@@ -140,12 +167,14 @@ class LLMEngine:
         self,
         prompt: str,
         max_tokens: int = 100,
+        priority: int = 0,
     ) -> int:
         """Add a generation request to the queue.
 
         Args:
             prompt: Input text prompt
             max_tokens: Maximum number of tokens to generate
+            priority: Request priority (higher = more important)
 
         Returns:
             Sequence ID for tracking the request
@@ -159,7 +188,7 @@ class LLMEngine:
             )
 
         # Add to scheduler
-        seq = self.scheduler.add_request(prompt_token_ids, max_tokens)
+        seq = self.scheduler.add_request(prompt_token_ids, max_tokens, priority=priority)
 
         # Store prompt for output
         self._prompts[seq.seq_id] = prompt
@@ -171,12 +200,13 @@ class LLMEngine:
         """Run one iteration of the generation loop.
 
         This is the core of continuous batching:
-        1. Schedule sequences for this iteration
-        2. Run prefill for new sequences
-        3. Run decode for continuing sequences
-        4. Sample next tokens
-        5. Update sequence states
-        6. Return any completed sequences
+        1. Schedule sequences for this iteration (includes preemption)
+        2. Run chunked prefill for sequences in progress
+        3. Run full prefill for new sequences
+        4. Run decode for continuing sequences
+        5. Sample next tokens
+        6. Update sequence states
+        7. Return any completed sequences
 
         Returns:
             List of completed GenerationOutput objects
@@ -189,7 +219,12 @@ class LLMEngine:
 
         completed = []
 
-        # Process prefill sequences (new sequences, one at a time for simplicity)
+        # Process chunked prefill sequences (partial prefill)
+        for i, seq in enumerate(scheduler_outputs.chunked_prefill_sequences):
+            num_tokens = scheduler_outputs.chunked_prefill_tokens[i]
+            self._run_chunked_prefill(seq, num_tokens)
+
+        # Process full prefill sequences (new sequences, one at a time for simplicity)
         for seq in scheduler_outputs.prefill_sequences:
             self._run_prefill(seq)
 
@@ -245,21 +280,38 @@ class LLMEngine:
         seq.append_token(next_token.item())
 
     def _run_prefill_paged(self, seq: Sequence) -> None:
-        """PagedAttention prefill with block-based KV cache."""
+        """PagedAttention prefill with block-based KV cache and prefix caching."""
         prompt_len = seq.get_prompt_len()
 
-        # Allocate blocks for the prompt
-        num_blocks_needed = (prompt_len + self.block_size - 1) // self.block_size
-        seq.block_table = self.block_manager.allocate_blocks_for_sequence(num_blocks_needed)
+        # Allocate blocks for the prompt (with prefix caching)
+        seq.block_table, seq.shared_prefix_len = (
+            self.block_manager.allocate_blocks_with_prefix_caching(seq.prompt_token_ids)
+        )
 
-        # Prepare input: all prompt tokens
+        # Determine which tokens need actual computation
+        # If we have cached prefix blocks, we only need to process remaining tokens
+        if seq.shared_prefix_len > 0 and seq.shared_prefix_len < prompt_len:
+            # Partial cache hit - process only non-cached tokens
+            tokens_to_process = seq.prompt_token_ids[seq.shared_prefix_len:]
+            start_pos = seq.shared_prefix_len
+        elif seq.shared_prefix_len >= prompt_len:
+            # Full cache hit - still need to run forward for final logits
+            # but KV cache is already populated for all prompt tokens
+            tokens_to_process = [seq.prompt_token_ids[-1]]  # Just last token
+            start_pos = prompt_len - 1
+        else:
+            # No cache hit - process all tokens
+            tokens_to_process = seq.prompt_token_ids
+            start_pos = 0
+
+        # Prepare input
         input_ids = torch.tensor(
-            [seq.prompt_token_ids], dtype=torch.long, device=self.device
+            [tokens_to_process], dtype=torch.long, device=self.device
         )
 
         # Context length includes all prompt tokens after writing
         context_lens = [prompt_len]
-        start_positions = [0]  # Writing from the beginning
+        start_positions = [start_pos]
 
         # Forward pass with PagedAttention
         logits = self.model(
@@ -273,6 +325,73 @@ class LLMEngine:
         # Sample first token
         next_token = self.sampler.sample(logits)
         seq.append_token(next_token.item())
+
+    def _run_chunked_prefill(self, seq: Sequence, num_tokens: int) -> None:
+        """Run chunked prefill for a sequence.
+
+        Processes a portion of the prompt tokens and updates prefill progress.
+        Only samples a token when all prompt tokens have been processed.
+
+        Args:
+            seq: Sequence to process
+            num_tokens: Number of tokens to prefill in this chunk
+        """
+        if self.use_paged_attention:
+            self._run_chunked_prefill_paged(seq, num_tokens)
+        else:
+            # Legacy mode: just do full prefill (chunked not supported)
+            self._run_prefill_legacy(seq)
+
+    def _run_chunked_prefill_paged(self, seq: Sequence, num_tokens: int) -> None:
+        """PagedAttention chunked prefill.
+
+        Args:
+            seq: Sequence to process
+            num_tokens: Number of tokens to prefill in this chunk
+        """
+        start_pos = seq.num_prefilled_tokens
+        end_pos = start_pos + num_tokens
+        chunk_tokens = seq.prompt_token_ids[start_pos:end_pos]
+
+        # Allocate blocks for the chunk if needed
+        total_tokens_after = end_pos
+        blocks_needed = compute_num_blocks(total_tokens_after, self.block_size)
+
+        if seq.block_table is None:
+            seq.block_table = self.block_manager.allocate_blocks_for_sequence(blocks_needed)
+        else:
+            # Allocate additional blocks if needed
+            current_blocks = seq.block_table.num_blocks()
+            new_blocks_needed = blocks_needed - current_blocks
+            for _ in range(new_blocks_needed):
+                block_id = self.block_manager.allocate_block()
+                seq.block_table.append_block(block_id)
+
+        # Prepare input: chunk tokens
+        input_ids = torch.tensor(
+            [chunk_tokens], dtype=torch.long, device=self.device
+        )
+
+        # Context length is total tokens we'll have after this chunk
+        context_lens = [end_pos]
+        start_positions = [start_pos]  # Writing from this position
+
+        # Forward pass with PagedAttention
+        logits = self.model(
+            input_ids,
+            block_kv_cache=self.block_kv_cache,
+            block_tables=[seq.block_table],
+            context_lens=context_lens,
+            start_positions=start_positions,
+        )
+
+        # Update prefill progress
+        seq.num_prefilled_tokens = end_pos
+
+        # If all prompt tokens are processed, sample the first output token
+        if seq.num_prefilled_tokens >= len(seq.prompt_token_ids):
+            next_token = self.sampler.sample(logits)
+            seq.append_token(next_token.item())
 
     def _run_decode(self, sequences: List[Sequence]) -> None:
         """Run decode phase for continuing sequences.
@@ -434,6 +553,14 @@ class LLMEngine:
             "max_batch_size": self.max_batch_size,
             "scheduler": str(self.scheduler),
             "use_paged_attention": self.use_paged_attention,
+            # Advanced scheduling (Phase 4)
+            "scheduling_policy": self.scheduling_policy.value,
+            "enable_preemption": self.enable_preemption,
+            "max_prefill_tokens": self.max_prefill_tokens,
+            "enable_prefix_caching": self.enable_prefix_caching,
+            # Optimizations (Phase 5)
+            "use_flash_attn": self.use_flash_attn,
+            "flash_attn_available": self.model.use_flash_attn if hasattr(self.model, 'use_flash_attn') else False,
         }
 
         # Add PagedAttention-specific stats
@@ -445,5 +572,13 @@ class LLMEngine:
                 "used_blocks": self.block_manager.num_blocks - self.block_manager.get_num_free_blocks(),
                 "kv_cache_memory_mb": self.block_kv_cache.memory_usage_mb,
             })
+
+            # Add prefix cache stats
+            if self.enable_prefix_caching:
+                prefix_stats = self.block_manager.get_prefix_cache_stats()
+                stats.update({
+                    "prefix_cache_blocks": prefix_stats["cached_blocks"],
+                    "prefix_cache_refs": prefix_stats["total_references"],
+                })
 
         return stats

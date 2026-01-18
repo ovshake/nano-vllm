@@ -92,3 +92,6 @@ benchmarks/results/
 
 CLAUDE.md
 todo.md
+ISSUES.md
+.claude 
+*.json

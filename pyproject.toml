@@ -18,6 +18,9 @@ dependencies = [
 dev = [
     "pytest>=7.0.0",
 ]
+educational = [
+    "rich>=13.0.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

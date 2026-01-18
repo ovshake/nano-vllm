@@ -1,5 +1,6 @@
 """Sequence abstraction for tracking generation requests."""
 
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional, TYPE_CHECKING
@@ -14,6 +15,7 @@ class SequenceStatus(Enum):
 
     WAITING = "waiting"  # In queue, not yet started (no KV cache)
     RUNNING = "running"  # Currently being processed (has KV cache)
+    SWAPPED = "swapped"  # Preempted, KV cache freed, waiting to resume
     FINISHED = "finished"  # Generation complete
 
 
@@ -40,6 +42,16 @@ class Sequence:
 
     # Block table for PagedAttention (Phase 3 - maps logical to physical blocks)
     block_table: Optional["BlockTable"] = None
+
+    # Priority scheduling (Phase 4): higher value = higher priority
+    priority: int = 0
+    arrival_time: float = field(default_factory=time.time)
+
+    # Chunked prefill tracking (Phase 4)
+    num_prefilled_tokens: int = 0
+
+    # Prefix caching (Phase 4): number of tokens using shared blocks
+    shared_prefix_len: int = 0
 
     def get_len(self) -> int:
         """Total length of the sequence (prompt + generated tokens)."""
@@ -88,6 +100,39 @@ class Sequence:
         """Check if this sequence needs prefill (hasn't generated any tokens yet)."""
         return len(self.output_token_ids) == 0
 
+    def is_chunked_prefill(self) -> bool:
+        """Check if this sequence is in the middle of chunked prefill."""
+        return self.num_prefilled_tokens > 0 and self.num_prefilled_tokens < len(self.prompt_token_ids)
+
+    def get_remaining_prefill_tokens(self) -> int:
+        """Get number of tokens remaining to prefill."""
+        return len(self.prompt_token_ids) - self.num_prefilled_tokens
+
+    def get_next_chunk_tokens(self, chunk_size: int) -> List[int]:
+        """Get the next chunk of tokens to prefill.
+
+        Args:
+            chunk_size: Maximum tokens in this chunk
+
+        Returns:
+            List of token IDs to process in this chunk
+        """
+        start = self.num_prefilled_tokens
+        end = min(start + chunk_size, len(self.prompt_token_ids))
+        return self.prompt_token_ids[start:end]
+
+    def reset_for_recompute(self) -> None:
+        """Reset sequence state for recomputation after preemption.
+
+        Clears output tokens and prefill progress so the sequence
+        can be re-processed from scratch.
+        """
+        self.output_token_ids = []
+        self.num_prefilled_tokens = 0
+        self.status = SequenceStatus.WAITING
+        self.block_table = None
+        self.kv_cache = None
+
     def get_num_blocks_needed(self, block_size: int) -> int:
         """Calculate how many blocks are needed for current sequence length.
 
@@ -119,5 +164,6 @@ class Sequence:
             f"Sequence(id={self.seq_id}, "
             f"prompt_len={self.get_prompt_len()}, "
             f"output_len={self.get_output_len()}, "
-            f"status={self.status.value})"
+            f"status={self.status.value}, "
+            f"priority={self.priority})"
         )

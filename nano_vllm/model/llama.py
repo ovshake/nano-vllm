@@ -4,6 +4,9 @@ Supports three cache modes:
 1. Single KV cache (Phase 1 - backward compat)
 2. List of per-sequence KV caches (Phase 2 - continuous batching)
 3. PagedAttention with block-based KV cache (Phase 3)
+
+Optimizations (Phase 5):
+- FlashAttention integration for memory-efficient attention
 """
 
 import math
@@ -15,6 +18,10 @@ import torch.nn.functional as F
 
 from nano_vllm.config import ModelConfig
 from nano_vllm.attention.paged_attention import paged_attention, write_to_paged_cache
+from nano_vllm.attention.flash_attention import (
+    is_flash_attn_available,
+    attention as unified_attention,
+)
 
 if TYPE_CHECKING:
     from nano_vllm.cache import KVCache, BlockKVCache
@@ -114,9 +121,10 @@ class LlamaAttention(nn.Module):
     serving multiple query heads. This reduces memory and computation.
 
     Supports batched execution with per-sequence KV caches.
+    Supports FlashAttention for memory-efficient computation (Phase 5).
     """
 
-    def __init__(self, config: ModelConfig, layer_idx: int):
+    def __init__(self, config: ModelConfig, layer_idx: int, use_flash_attn: bool = True):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -125,6 +133,9 @@ class LlamaAttention(nn.Module):
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         self.num_kv_groups = self.num_heads // self.num_kv_heads  # How many Q heads per KV head
+
+        # FlashAttention support
+        self.use_flash_attn = use_flash_attn and is_flash_attn_available()
 
         # Projections
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
@@ -220,20 +231,16 @@ class LlamaAttention(nn.Module):
                 kv_caches, key_states, value_states
             )
 
-        # Repeat KV heads for GQA: [batch, num_kv_heads, seq, head_dim] -> [batch, num_heads, seq, head_dim]
-        key_states = self._repeat_kv(key_states)
-        value_states = self._repeat_kv(value_states)
-
-        # Compute attention scores
-        attn_weights = torch.matmul(query_states, key_states.transpose(-2, -1)) / math.sqrt(self.head_dim)
-
-        # Apply attention mask (causal + padding)
-        if attention_mask is not None:
-            attn_weights = attn_weights + attention_mask
-
-        # Softmax and apply to values
-        attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-        attn_output = torch.matmul(attn_weights, value_states)
+        # Use unified attention (FlashAttention if available, otherwise standard)
+        attn_output = unified_attention(
+            query=query_states,
+            key=key_states,
+            value=value_states,
+            attention_mask=attention_mask,
+            num_kv_groups=self.num_kv_groups,
+            use_flash_attn=self.use_flash_attn,
+            causal=True,
+        )
 
         # Reshape back: [batch, num_heads, seq_len, head_dim] -> [batch, seq_len, hidden_size]
         attn_output = attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
@@ -327,9 +334,9 @@ class LlamaDecoderLayer(nn.Module):
     (Pre-norm architecture with residual connections)
     """
 
-    def __init__(self, config: ModelConfig, layer_idx: int):
+    def __init__(self, config: ModelConfig, layer_idx: int, use_flash_attn: bool = True):
         super().__init__()
-        self.self_attn = LlamaAttention(config, layer_idx)
+        self.self_attn = LlamaAttention(config, layer_idx, use_flash_attn=use_flash_attn)
         self.mlp = LlamaMLP(config)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -375,13 +382,15 @@ class LlamaDecoderLayer(nn.Module):
 class LlamaModel(nn.Module):
     """Llama transformer model (without language modeling head)."""
 
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, use_flash_attn: bool = True):
         super().__init__()
         self.config = config
+        self.use_flash_attn = use_flash_attn
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList([
-            LlamaDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)
+            LlamaDecoderLayer(config, layer_idx, use_flash_attn=use_flash_attn)
+            for layer_idx in range(config.num_hidden_layers)
         ])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -424,22 +433,34 @@ class LlamaModel(nn.Module):
 
         # Create causal attention mask if not provided
         # Note: For PagedAttention, the paged_attention function handles masking internally
+        # Note: For SDPA with is_causal=True (prefill, no cache), we skip mask creation
+        # Use float32 for mask dtype (input_ids.dtype is int64 which can't hold -inf)
+        mask_dtype = torch.float32
         if attention_mask is None and block_kv_cache is None:
-            if kv_cache is not None:
-                # Single sequence with cache
+            if kv_cache is not None and seq_len > 1:
+                # Single sequence with cache AND multiple query tokens (chunked prefill)
+                # Need explicit mask because query_len != kv_len
                 attention_mask = self._create_causal_mask(
-                    seq_len, input_ids.device, input_ids.dtype, past_len=kv_cache.seq_len
+                    seq_len, input_ids.device, mask_dtype, past_len=kv_cache.seq_len
                 )
+                # Note: For seq_len=1 decode, no mask needed - SDPA handles it
             elif kv_caches is not None:
-                # Batched with per-sequence caches
+                # Batched with per-sequence caches - need mask for padding
                 attention_mask = self._create_batched_causal_mask(
-                    kv_caches, seq_len, input_ids.device, input_ids.dtype
+                    kv_caches, seq_len, input_ids.device, mask_dtype
                 )
-            elif seq_len > 1:
-                attention_mask = self._create_causal_mask(seq_len, input_ids.device, input_ids.dtype)
+            # For prefill (no cache, seq_len > 1): let SDPA use is_causal=True
+            # This is handled in unified_attention via causal=True parameter
 
         # Embed tokens
         hidden_states = self.embed_tokens(input_ids)
+
+        # Begin forward pass for KV caches (fixes write position for all layers)
+        if kv_cache is not None:
+            kv_cache.begin_forward(seq_len)
+        if kv_caches is not None:
+            for cache in kv_caches:
+                cache.begin_forward(seq_len)
 
         # Pass through decoder layers
         for layer in self.layers:
@@ -455,6 +476,13 @@ class LlamaModel(nn.Module):
                 start_positions,
             )
 
+        # End forward pass for KV caches (commits seq_len update)
+        if kv_cache is not None:
+            kv_cache.end_forward()
+        if kv_caches is not None:
+            for cache in kv_caches:
+                cache.end_forward()
+
         # Final normalization
         hidden_states = self.norm(hidden_states)
 
@@ -469,11 +497,17 @@ class LlamaModel(nn.Module):
         Masked positions are set to -inf, unmasked to 0.
         """
         total_len = past_len + seq_len
-        # Create mask for current tokens attending to all tokens (past + current)
-        mask = torch.full((seq_len, total_len), float("-inf"), device=device, dtype=dtype)
-        # Each position i can attend to positions 0 to past_len + i
-        for i in range(seq_len):
-            mask[i, : past_len + i + 1] = 0
+        # Create mask using vectorized operations (faster than for-loop)
+        # Row indices: [0, 1, 2, ..., seq_len-1]
+        # Col indices: [0, 1, 2, ..., total_len-1]
+        # Position i can attend to columns 0 to past_len + i
+        row_idx = torch.arange(seq_len, device=device).unsqueeze(1)
+        col_idx = torch.arange(total_len, device=device).unsqueeze(0)
+        # Causal condition: col <= past_len + row
+        causal_mask = col_idx <= (past_len + row_idx)
+        # Convert to attention mask: True -> 0, False -> -inf
+        mask = torch.where(causal_mask, torch.tensor(0.0, device=device, dtype=dtype),
+                          torch.tensor(float("-inf"), device=device, dtype=dtype))
         return mask.unsqueeze(0).unsqueeze(0)  # [1, 1, seq_len, total_len]
 
     def _create_batched_causal_mask(
@@ -513,10 +547,11 @@ class LlamaModel(nn.Module):
 class LlamaForCausalLM(nn.Module):
     """Llama model with language modeling head for text generation."""
 
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, use_flash_attn: bool = True):
         super().__init__()
         self.config = config
-        self.model = LlamaModel(config)
+        self.use_flash_attn = use_flash_attn
+        self.model = LlamaModel(config, use_flash_attn=use_flash_attn)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def forward(
