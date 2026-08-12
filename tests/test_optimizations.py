@@ -201,9 +201,9 @@ class TestAttentionNumerics:
         # Create inputs where each position is distinct
         query = torch.zeros(batch_size, num_heads, seq_len, head_dim)
         key = torch.zeros(batch_size, num_heads, seq_len, head_dim)
-        value = torch.eye(seq_len).unsqueeze(0).unsqueeze(0).expand(
+        value = torch.eye(seq_len, head_dim).unsqueeze(0).unsqueeze(0).expand(
             batch_size, num_heads, seq_len, head_dim
-        )[:, :, :, :head_dim]
+        )
 
         # Create causal mask
         mask = torch.full((seq_len, seq_len), float("-inf"))
