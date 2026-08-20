@@ -265,6 +265,7 @@ class LlamaAttention(nn.Module):
             Gathered keys and values with padding
         """
         batch_size = len(kv_caches)
+        new_seq_len = key_states.shape[2]
 
         # Update each cache with its new KV states
         for i, cache in enumerate(kv_caches):
@@ -272,8 +273,11 @@ class LlamaAttention(nn.Module):
             v_i = value_states[i : i + 1]
             cache.update(self.layer_idx, k_i, v_i)
 
-        # Gather all cached states (with padding to max length)
-        max_len = max(cache.seq_len for cache in kv_caches)
+        # Gather all cached states (with padding to max length).
+        # cache.seq_len isn't committed until end_forward() runs after all layers,
+        # so it still reflects the pre-update length here — add new_seq_len to
+        # account for the tokens this call just wrote via cache.update() above.
+        max_len = max(cache.seq_len + new_seq_len for cache in kv_caches)
 
         gathered_keys = torch.zeros(
             (batch_size, self.num_kv_heads, max_len, self.head_dim),
@@ -287,7 +291,7 @@ class LlamaAttention(nn.Module):
         )
 
         for i, cache in enumerate(kv_caches):
-            seq_len = cache.seq_len
+            seq_len = cache.seq_len + new_seq_len
             gathered_keys[i, :, :seq_len, :] = cache.cache[self.layer_idx, 0, :, :seq_len, :]
             gathered_values[i, :, :seq_len, :] = cache.cache[self.layer_idx, 1, :, :seq_len, :]
 
@@ -434,8 +438,10 @@ class LlamaModel(nn.Module):
         # Create causal attention mask if not provided
         # Note: For PagedAttention, the paged_attention function handles masking internally
         # Note: For SDPA with is_causal=True (prefill, no cache), we skip mask creation
-        # Use float32 for mask dtype (input_ids.dtype is int64 which can't hold -inf)
-        mask_dtype = torch.float32
+        # SDPA requires the additive mask dtype to match the query dtype, so derive it
+        # from the model's actual weights rather than hardcoding float32 (which breaks
+        # fp16/bf16 inference on GPU).
+        mask_dtype = self.embed_tokens.weight.dtype
         if attention_mask is None and block_kv_cache is None:
             if kv_cache is not None and seq_len > 1:
                 # Single sequence with cache AND multiple query tokens (chunked prefill)
