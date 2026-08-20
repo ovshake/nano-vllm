@@ -434,8 +434,10 @@ class LlamaModel(nn.Module):
         # Create causal attention mask if not provided
         # Note: For PagedAttention, the paged_attention function handles masking internally
         # Note: For SDPA with is_causal=True (prefill, no cache), we skip mask creation
-        # Use float32 for mask dtype (input_ids.dtype is int64 which can't hold -inf)
-        mask_dtype = torch.float32
+        # SDPA requires the additive mask dtype to match the query dtype, so derive it
+        # from the model's actual weights rather than hardcoding float32 (which breaks
+        # fp16/bf16 inference on GPU).
+        mask_dtype = self.embed_tokens.weight.dtype
         if attention_mask is None and block_kv_cache is None:
             if kv_cache is not None and seq_len > 1:
                 # Single sequence with cache AND multiple query tokens (chunked prefill)
